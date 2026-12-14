@@ -7,6 +7,7 @@ from urllib.parse import urlparse, parse_qs
 from urllib.request import Request, urlopen
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from lxml import html
+CATALOG_SCHEMA = 2
 ROOT=Path(__file__).resolve().parent
 CACHE=ROOT/'cache';CACHE.mkdir(exist_ok=True)
 LOCK=threading.Lock()
@@ -44,20 +45,77 @@ def identity(cell):
   c=el.get('class','');v=text(el)
   if ('status' in c or 'injury' in c) and v in {'O','Q','P','GTD','D','INJ','IL','NA','OFS','SUSP'}:st=v;break
  return {'id':a.get('data-ys-playerid'),'name':label,'nba':canon(m.group(1)) if m else '', 'positions':m.group(2).split(',') if m else [],'injury':st,'newsUrl':f'https://sports.yahoo.com/nba/players/{a.get("data-ys-playerid")}/news'}
+def player_columns(table):
+ # Yahoo may insert optional columns such as position rank.
+ headers = table.xpath('./thead/tr[last()]/*[self::th or self::td]')
+ sort_keys = {
+  '0':'gp', 'OR':'preRank', 'AR':'rank', 'R_PO':'rosteredPct', 'MPG':'mpg',
+  '4':'fgm', '5':'fg', '7':'ftm', '8':'ft', '10':'threes', '12':'pts',
+  '15':'reb', '16':'ast', '17':'stl', '18':'blk', '19':'to'
+ }
+ labels = {
+  'ROSTERSTATUS':'availability', 'GP':'gp', 'PRESEASON':'preRank',
+  'CURRENT':'rank', 'ROS':'rosteredPct', 'MPG':'mpg', 'FGMA':'fgm',
+  'FG':'fg', 'FTMA':'ftm', 'FT':'ft', '3PTM':'threes', 'PTS':'pts',
+  'REB':'reb', 'AST':'ast', 'ST':'stl', 'STL':'stl', 'BLK':'blk', 'TO':'to'
+ }
+ columns = {}
+ index = 0
+ for header in headers:
+  links = header.xpath('.//a[@href]')
+  sorts = [parse_qs(urlparse(link.get('href')).query).get('sort', [''])[0] for link in links]
+  key = next((sort_keys[value] for value in sorts if value in sort_keys), None)
+  if key is None:
+   label = re.sub(r'[^A-Z0-9]', '', text(header).upper())
+   key = labels.get(label)
+  if key:
+   columns[key] = index
+  index += int(header.get('colspan', '1'))
+ required = set(labels.values())
+ if not required.issubset(columns):
+  raise ValueError('Yahoo oyuncu istatistik sütunları okunamadı. Eksik alanlar: ' +
+                   ', '.join(sorted(required - columns.keys())))
+ return columns
+
 def parse_players(source):
- d=html.fromstring(source);result=[]
- for row in d.xpath('//table//tr[td[contains(concat(" ",normalize-space(@class)," ")," player ")]]'):
-  cells=row.xpath('./td');pc=row.xpath('./td[contains(concat(" ",normalize-space(@class)," ")," player ")]')[0];p=identity(pc)
-  if not p or len(cells)<21:continue
-  vals=[text(c) for c in cells]
-  p.update(gp=num(vals[5]),preRank=num(vals[6]),rank=num(vals[7]),rosteredPct=num(vals[8]))
-  try:mm,ss=vals[9].split(':');p['mpg']=float(mm)+float(ss)/60
-  except ValueError:p['mpg']=None
-  stats={}
-  for key,idx in [('fgm',10),('ftm',12)]:
-   pair=vals[idx].split('/');stats[key]=num(pair[0]);stats[key.replace('m','a')]=num(pair[1]) if len(pair)==2 else None
-  for key,idx in [('fg',11),('ft',13),('threes',14),('pts',15),('reb',16),('ast',17),('stl',18),('blk',19),('to',20)]:stats[key]=num(vals[idx])
-  p['seasonTotals']=dict(stats);p['stats']={k:(v if k in {'fg','ft'} else v/p['gp'] if v is not None and p['gp'] else 0 if p['gp']==0 else None) for k,v in stats.items()};p['_availability']='FA' if vals[4]=='FA' else 'W' if re.match(r'^W\b',vals[4]) else 'owned';result.append(p)
+ document = html.fromstring(source)
+ result = []
+ for table in document.xpath('//table'):
+  rows = table.xpath('./tbody/tr[td[contains(concat(" ",normalize-space(@class)," ")," player ")]] | ./tr[td[contains(concat(" ",normalize-space(@class)," ")," player ")]]')
+  if not rows:
+   continue
+  columns = player_columns(table)
+  for row in rows:
+   cells = row.xpath('./td')
+   player = identity(row.xpath('./td[contains(concat(" ",normalize-space(@class)," ")," player ")]')[0])
+   if not player:
+    continue
+   if len(cells) <= max(columns.values()):
+    raise ValueError('Yahoo oyuncu satırı eksik. Ligi tekrar yenile.')
+   values = {key:text(cells[index]) for key,index in columns.items()}
+   player.update({key:num(values[key]) for key in ('gp','preRank','rank','rosteredPct')})
+   minutes = re.fullmatch(r'(\d+):(\d{2})', values['mpg'])
+   player['mpg'] = int(minutes[1]) + int(minutes[2])/60 if minutes else None
+   invalid_games = player['gp'] is None and values['gp'] not in {'', '-', '–', '—'}
+   missing_minutes = (player['gp'] or 0) > 0 and player['mpg'] is None
+   if invalid_games or missing_minutes:
+    raise ValueError('Yahoo oyuncusunun maç veya dakika verisi okunamadı: ' + player['name'])
+   stats = {}
+   for key in ('fgm','ftm'):
+    pair = values[key].split('/')
+    if len(pair) != 2 and (player['gp'] or 0) > 0:
+     raise ValueError('Yahoo şut istatistikleri okunamadı: ' + player['name'])
+    stats[key] = num(pair[0])
+    stats[key.replace('m','a')] = num(pair[1]) if len(pair) == 2 else None
+   for key in ('fg','ft','threes','pts','reb','ast','stl','blk','to'):
+    stats[key] = num(values[key])
+   player['seasonTotals'] = dict(stats)
+   player['stats'] = {key:(value if key in {'fg','ft'} else value/player['gp']
+                          if value is not None and player['gp'] else None)
+                      for key,value in stats.items()}
+   availability = values['availability']
+   player['_availability'] = 'FA' if availability == 'FA' else 'W' if re.match(r'^W\b', availability) else 'owned'
+   result.append(player)
  return result
 
 def parse_rosters(source,league):
@@ -111,7 +169,7 @@ def refresh(lid):
    available[pid]='owned'
  for p in byid.values():
   gp=games.get(p['nba']);p['teamGp']=gp;p['participation']=p['gp']/gp if gp and p.get('gp') is not None and p['gp']<=gp else None
- stamp=now();catalog={'season':season(),'updatedAt':stamp,'players':list(byid.values()),'teamGames':games,'sources':['Yahoo season totals and per-appearance minutes','ESPN NBA standings'],'warnings':warnings,'dailyAddsAvailable':False}
+ stamp=now();catalog={'schemaVersion':CATALOG_SCHEMA,'season':season(),'updatedAt':stamp,'players':list(byid.values()),'teamGames':games,'sources':['Yahoo season totals and per-appearance minutes','ESPN NBA standings'],'warnings':warnings,'dailyAddsAvailable':False}
  league={'id':lid,'name':'Yahoo ligi '+lid,'updatedAt':stamp,'teams':teams,'availability':available,'lineups':{k:{pid:v['slot'] for pid,v in line.items()} for k,line in lineups.items()},'publicOnly':True}
  title=html.fromstring(get(f'https://basketball.fantasysports.yahoo.com/nba/{lid}')).xpath('string(//title)');league['name']=title.split('|')[0].strip() or league['name']
  with LOCK:atomic(CACHE/f'catalog-{season()}.json',catalog);atomic(CACHE/f'league-{lid}.json',league)
@@ -327,7 +385,9 @@ class Handler(SimpleHTTPRequestHandler):
     if async_mode:
      token=start_job(lid);self.reply(202,{'job':token,'state':'loading'});return
     path=CACHE/f'league-{lid}.json';cp=CACHE/f'catalog-{season()}.json'
-    if not force and path.exists() and cp.exists() and time.time()-path.stat().st_mtime<900 and time.time()-cp.stat().st_mtime<900:result={'league':json.loads(path.read_text()),'catalog':json.loads(cp.read_text())}
+    cached_catalog = json.loads(cp.read_text()) if cp.exists() else {}
+    if not force and path.exists() and cp.exists() and cached_catalog.get('schemaVersion') == CATALOG_SCHEMA and time.time()-path.stat().st_mtime<900 and time.time()-cp.stat().st_mtime<900:
+     result={'league':json.loads(path.read_text()),'catalog':cached_catalog}
     else:result=refresh(lid)
     self.reply(200,result)
    except (BrokenPipeError,ConnectionResetError):return
