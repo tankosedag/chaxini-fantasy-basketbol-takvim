@@ -197,6 +197,8 @@
 .daily-player .ta-player{flex:1;min-width:0}
 .daily-player .ta-player strong{overflow-wrap:anywhere}
 .daily-rank{font-size:12px;color:var(--muted);min-width:2ch;font-variant-numeric:tabular-nums}
+.daily-league-owner{margin:8px 0 0;color:var(--mint);font-size:12px;overflow-wrap:anywhere}
+.daily-league-owner span:first-child{color:var(--muted)}
 .daily-count{display:grid;text-align:right;color:var(--mint);font-size:13px;font-variant-numeric:tabular-nums}
 .daily-count small,.daily-stats dt{font-size:10px;color:var(--muted);white-space:nowrap}
 .daily-stats{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:8px;margin:10px 0 0}
@@ -224,7 +226,13 @@
   <h1 id="dailyTitle">Günlük Analiz</h1>
   <button type="button" class="ta-primary" id="dailyRefresh">Günlük yenileme</button>
  </div>
- <p class="ta-muted">Yahoo Fantasy NBA genelindeki işlem sayıları. Oyuncu istatistikleri sezonun maç başı ortalamalarıdır.</p>
+ <form class="ta-connect" id="dailyLeagueForm">
+  <label>Yahoo lig bağlantısı
+   <input id="dailyLeagueUrl" type="url" placeholder="https://basketball.fantasysports.yahoo.com/nba/…" required>
+  </label>
+  <button type="submit" class="ta-primary" id="dailyLeagueLoad">Lig kadrolarını yükle</button>
+ </form>
+ <p class="ta-status" id="dailyLeagueStatus" role="status" aria-live="polite" hidden></p>
  <p class="ta-status" id="dailyStatus" role="status" aria-live="polite"></p>
  <div class="daily-grid" id="dailyLists" hidden>
   <section class="daily-panel" aria-labelledby="dailyAddsTitle">

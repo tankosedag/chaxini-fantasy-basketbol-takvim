@@ -221,6 +221,20 @@ def daily_trends(force=False):
   return payload
 
 
+def daily_league_rosters(league_id):
+ source = get(f'https://basketball.fantasysports.yahoo.com/nba/{league_id}/startingrosters')
+ teams, _ = parse_rosters(source, league_id)
+ owners = {
+  player_id: team['name']
+  for team in teams
+  for player_id in team['playerIds']
+ }
+ if not owners:
+  raise ValueError('Yahoo ligindeki oyuncu kadroları okunamadı.')
+ return {'id': league_id, 'owners': owners}
+
+
+
 def daily_catalog():
  season_year = season()
  paths = [CACHE / f'catalog-{season_year}.json', CACHE / f'daily-catalog-{season_year}.json']
@@ -481,6 +495,16 @@ class Handler(SimpleHTTPRequestHandler):
     self.reply(200, daily_trends(force))
    except Exception as exc:
     self.reply(502, {'error': str(exc)})
+   return
+  if u.path == '/api/daily-league':
+   league_id = parse_qs(u.query).get('id', [''])[0]
+   if not re.fullmatch(r'\d{1,10}', league_id):
+    self.reply(400, {'error': 'Geçerli Yahoo NBA lig bağlantısı gir.'})
+    return
+   try:
+    self.reply(200, daily_league_rosters(league_id))
+   except Exception:
+    self.reply(502, {'error': 'Yahoo lig kadroları alınamadı.'})
    return
   if u.path == '/api/daily-stats':
    params = parse_qs(u.query)

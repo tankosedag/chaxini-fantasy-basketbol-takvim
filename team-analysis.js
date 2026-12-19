@@ -247,6 +247,46 @@ let dailyPayload = null;
 let dailyPlayers = [];
 let dailyLoading = false;
 let dailyCheckedAt = 0;
+let dailyLeagueId = '';
+let dailyLeagueOwners = null;
+let dailyLeagueLoading = false;
+
+try {
+ dailyLeagueId = localStorage.getItem('chaxini-daily-league') || '';
+ if (dailyLeagueId) el('dailyLeagueUrl').value = 'https://basketball.fantasysports.yahoo.com/nba/' + dailyLeagueId;
+} catch {}
+
+function dailyLeagueStatus(message) {
+ const status = el('dailyLeagueStatus');
+ status.hidden = !message;
+ status.textContent = message;
+}
+
+async function loadDailyLeague(id) {
+ if (dailyLeagueLoading) return;
+ dailyLeagueLoading = true;
+ el('dailyLeagueLoad').disabled = true;
+ dailyLeagueOwners = null;
+ if (dailyPayload) renderDaily();
+ dailyLeagueStatus('Yahoo lig kadroları yükleniyor…');
+ try {
+  const {payload} = await fetchDaily('/api/daily-league?' + new URLSearchParams({id}));
+  if (payload.id !== id || !payload.owners || !Object.keys(payload.owners).length) {
+   throw Error('Yahoo lig kadroları alınamadı.');
+  }
+  dailyLeagueId = id;
+  dailyLeagueOwners = payload.owners;
+  try { localStorage.setItem('chaxini-daily-league', id); } catch {}
+  dailyLeagueStatus('Lig kadroları güncellendi.');
+ } catch {
+  dailyLeagueStatus('Yahoo lig kadroları alınamadı. Lig bağlantısını ve erişimini kontrol et.');
+ } finally {
+  dailyLeagueLoading = false;
+  el('dailyLeagueLoad').disabled = false;
+  if (dailyPayload) renderDaily();
+ }
+}
+
 
 function renderDailyList(metric, target, countLabel) {
  const number = new Intl.NumberFormat(window.ChaxiniI18n?.locale() || 'tr-TR');
@@ -256,6 +296,10 @@ function renderDailyList(metric, target, countLabel) {
   const player = {...trend, nba: trend.nba || stats?.nba,
    positions: trend.positions.length ? trend.positions : stats?.positions || [],
    injury: trend.injury || stats?.injury};
+  const owner = dailyLeagueOwners?.[trend.id];
+  const leagueStatus = dailyLeagueOwners
+   ? `<p class="daily-league-owner"><span>Lig durumu</span> · ${owner ? `<span data-no-translate>${esc(owner)}</span>` : '<span>Boşta</span>'}</p>`
+   : '';
   const averages = dailyStatsColumns.map(([key, label]) => {
    const value = key === 'mpg' ? stats?.mpg : stats?.stats?.[key];
    const suffix = key === 'fg' || key === 'ft';
@@ -267,6 +311,7 @@ function renderDailyList(metric, target, countLabel) {
     ${playerName(player)}
     <div class="daily-count"><strong>${number.format(trend.count)}</strong><small>${countLabel}</small></div>
    </div>
+   ${leagueStatus}
    <dl class="daily-stats">${averages}</dl>
    ${rotationContext(player, dailyPlayers)}
   </li>`;
@@ -343,9 +388,26 @@ async function loadDaily(force = false) {
  }
 }
 
-el('dailyRefresh').onclick = () => loadDaily(true);
+el('dailyLeagueForm').onsubmit = event => {
+ event.preventDefault();
+ let id;
+ try {
+  id = leagueId(el('dailyLeagueUrl').value.trim());
+  if (id.length > 10) throw Error('Geçerli Yahoo NBA lig bağlantısı gir.');
+ } catch (error) {
+  dailyLeagueStatus(error.message);
+  return;
+ }
+ loadDailyLeague(id);
+};
+el('dailyRefresh').onclick = () => {
+ if (dailyLeagueId) loadDailyLeague(dailyLeagueId);
+ loadDaily(true);
+};
 function openDaily() {
- if (location.hash === '#gunluk-analiz' && Date.now() - dailyCheckedAt >= 60000) loadDaily();
+ if (location.hash !== '#gunluk-analiz') return;
+ if (dailyLeagueId && !dailyLeagueOwners) loadDailyLeague(dailyLeagueId);
+ if (Date.now() - dailyCheckedAt >= 60000) loadDaily();
 }
 window.addEventListener('hashchange', openDaily);
 window.addEventListener('chaxini-language', () => {
