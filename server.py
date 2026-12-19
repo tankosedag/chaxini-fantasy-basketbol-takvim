@@ -3,7 +3,7 @@ Only reads public pages; never asks for Yahoo credentials or performs roster tra
 """
 import concurrent.futures, datetime as dt, json, os, re, threading, time, uuid, traceback
 from pathlib import Path
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, urlencode
 from urllib.request import Request, urlopen
 from http.server import ThreadingHTTPServer, SimpleHTTPRequestHandler
 from lxml import html
@@ -152,6 +152,117 @@ def fetch_catalog(lid):
   if any(len(page)<25 for page in pages):complete=True;break
  if not allp or not complete:raise ValueError('Oyuncu havuzu tamamlanamadı; eksik havuzla öneri üretilmedi.')
  return list(allp.values())
+
+TREND_LIMIT = 15
+TREND_URL = 'https://basketball.fantasysports.yahoo.com/nba/buzzindex'
+TREND_SORTS = {'adds': 'BI_A', 'drops': 'BI_D'}
+TREND_LOCK = threading.Lock()
+TREND_CACHE = None
+DAILY_STATS_LOCK = threading.Lock()
+DAILY_STATS_WORKER = concurrent.futures.ThreadPoolExecutor(max_workers=1)
+DAILY_STATS_JOB = None
+
+
+def read_trends(source, metric):
+ document = html.fromstring(source)
+ sort_code = TREND_SORTS[metric]
+ for table in document.xpath('//table[thead]'):
+  columns = {}
+  source_date = None
+  column = 0
+  for header in table.xpath('./thead/tr[last()]/th'):
+   for link in header.xpath('.//a[@href]'):
+    query = parse_qs(urlparse(link.get('href')).query)
+    if query.get('sort', [''])[0] == sort_code:
+     columns[metric] = column
+     source_date = query.get('date', [''])[0]
+    if 'player' in header.get('class', '').split() or text(link) == 'Player':
+     columns['player'] = column
+   column += int(header.get('colspan', '1'))
+  if not {'player', metric}.issubset(columns):
+   continue
+  if not source_date or not re.fullmatch(r'\d{4}-\d{2}-\d{2}', source_date):
+   raise ValueError('Yahoo işlem tarihi okunamadı.')
+  players = {}
+  for row in table.xpath('./tbody/tr[td] | ./tr[td]'):
+   cells = row.xpath('./td')
+   if len(cells) <= max(columns.values()):
+    continue
+   player = identity(cells[columns['player']])
+   if not player:
+    continue
+   count = re.sub(r'[,\s]', '', text(cells[columns[metric]]))
+   if not count.isdecimal():
+    raise ValueError('Yahoo işlem sayısı okunamadı.')
+   players[player['id']] = {**player, 'count': int(count)}
+  if not players:
+   raise ValueError('Yahoo işlem listesi okunamadı.')
+  ranked = sorted(players.values(), key=lambda player: -player['count'])
+  return source_date, [player for player in ranked if player['count'] > 0][:TREND_LIMIT]
+ raise ValueError('Yahoo işlem tablosu bulunamadı.')
+
+
+def daily_trends(force=False):
+ global TREND_CACHE
+ with TREND_LOCK:
+  if TREND_CACHE and not force:
+   saved_at, payload = TREND_CACHE
+   if time.monotonic() - saved_at < 60:
+    return payload
+  params = {'date': '', 'pos': 'ALL', 'src': 'combined', 'bimtab': 'ALL',
+            'trendtab': 'O', 'sort': TREND_SORTS['adds'], 'sdir': '1'}
+  source_date, adds = read_trends(get(TREND_URL + '?' + urlencode(params)), 'adds')
+  params.update(date=source_date, sort=TREND_SORTS['drops'])
+  dropped_date, drops = read_trends(get(TREND_URL + '?' + urlencode(params)), 'drops')
+  if dropped_date != source_date:
+   raise ValueError('Yahoo ekleme ve bırakma listelerinin tarihleri eşleşmedi.')
+  payload = {'date': source_date, 'updatedAt': now(), 'adds': adds, 'drops': drops}
+  TREND_CACHE = time.monotonic(), payload
+  return payload
+
+
+def daily_catalog():
+ season_year = season()
+ paths = [CACHE / f'catalog-{season_year}.json', CACHE / f'daily-catalog-{season_year}.json']
+ for path in sorted(paths, key=lambda candidate: candidate.stat().st_mtime if candidate.exists() else 0, reverse=True):
+  if path.exists() and time.time() - path.stat().st_mtime < 1800:
+   data = json.loads(path.read_text())
+   if data.get('schemaVersion') == CATALOG_SCHEMA and data.get('players'):
+    return data
+ return None
+
+
+def load_daily_catalog():
+ season_year = season()
+ league = os.getenv('DAILY_STATS_LEAGUE', '212112')
+ if not re.fullmatch(r'\d{1,10}', league):
+  raise ValueError('Günlük oyuncu istatistikleri için geçerli lig numarası gerekli.')
+ players = fetch_catalog(league)
+ data = {'schemaVersion': CATALOG_SCHEMA, 'season': season_year, 'updatedAt': now(), 'players': players}
+ atomic(CACHE / f'daily-catalog-{season_year}.json', data)
+ return data
+
+
+def daily_stats(ids, retry=False):
+ global DAILY_STATS_JOB
+ with DAILY_STATS_LOCK:
+  data = daily_catalog()
+  if data is None:
+   if DAILY_STATS_JOB is not None and DAILY_STATS_JOB.done():
+    error = DAILY_STATS_JOB.exception()
+    if error and not retry:
+     raise ValueError('Oyuncu istatistikleri Yahoo’dan alınamadı.') from error
+    DAILY_STATS_JOB = None
+   if DAILY_STATS_JOB is None:
+    DAILY_STATS_JOB = DAILY_STATS_WORKER.submit(load_daily_catalog)
+   return None
+ players = data['players']
+ teams = {player['nba'] for player in players if player['id'] in ids and player.get('nba')}
+ return {'updatedAt': data['updatedAt'], 'players': [
+  player for player in players
+  if player['id'] in ids or player.get('nba') in teams and player.get('injury')
+ ]}
+
 
 def atomic(path,obj):
  tmp=path.with_suffix('.tmp');tmp.write_text(json.dumps(obj,ensure_ascii=False));tmp.replace(path)
@@ -363,6 +474,25 @@ class Handler(SimpleHTTPRequestHandler):
     self.reply(200, league_matchup(*(params.get(key, [''])[0] for key in ('id','team','week'))))
    except Exception as e:
     self.reply(502, {'error': str(e)})
+   return
+  if u.path == '/api/daily-trends':
+   try:
+    force = parse_qs(u.query).get('refresh') == ['1']
+    self.reply(200, daily_trends(force))
+   except Exception as exc:
+    self.reply(502, {'error': str(exc)})
+   return
+  if u.path == '/api/daily-stats':
+   params = parse_qs(u.query)
+   ids = params.get('ids', [''])[0].split(',')
+   if len(ids) > TREND_LIMIT * 2 or any(not re.fullmatch(r'\d{1,10}', player_id) for player_id in ids):
+    self.reply(400, {'error': 'Geçersiz oyuncu listesi.'})
+    return
+   try:
+    result = daily_stats(set(ids), params.get('retry') == ['1'])
+    self.reply(200, result) if result is not None else self.reply(202, {'state': 'loading'})
+   except Exception as exc:
+    self.reply(502, {'error': str(exc)})
    return
   if u.path=='/api/game-status':
    try:self.reply(200,game_status(parse_qs(u.query).get('date',[''])[0]))

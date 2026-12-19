@@ -57,6 +57,18 @@ function render(){if(!catalog||!league||!window.data&&typeof data==='undefined')
  el('poolNote').textContent=state.list==='available'?'FA: serbest oyuncu. W: waiver sürecinde; hemen alınabileceği varsayılmaz.':'İstatistikler ortak oyuncu havuzundan gelir; lig değişince oyuncunun ortalaması değil, kadro ve müsaitlik bilgisi değişir.';
  drawRecommendations();drawEfficiency();persist();
 }
+function rotationContext(player, players) {
+ const statusCodes = {Q:'Q', QUESTIONABLE:'Q', D:'D', DOUBTFUL:'D', P:'P', PROBABLE:'P', O:'O', OUT:'O'};
+ const teammates = players.filter(teammate => {
+  const injury = String(teammate.injury || '').trim().toUpperCase();
+  return teammate.id !== player.id && player.nba && teammate.nba === player.nba &&
+   Object.hasOwn(statusCodes, injury) && teammate.positions.some(position => player.positions.includes(position));
+ }).slice(0, 3);
+ return teammates.length ? `<details><summary>Rotasyon bilgisi</summary>${teammates.map(teammate => {
+  const code = statusCodes[String(teammate.injury).trim().toUpperCase()];
+  return `<div>${esc(teammate.name)} (<span class="ta-rec-injury">${code}</span>)</div>`;
+ }).join('')}</details>` : '';
+}
 function drawRecommendations() {
  const categories = needs();
  const recommendations = E.recommend(catalog.players, league.availability, roster(), categories, el('includeWaiver').checked);
@@ -71,19 +83,10 @@ function drawRecommendations() {
   ['ORT. DK', player => format(player.mpg)],
   ['MAÇ', player => `${player.gp}/${player.teamGp}`]
  ];
- const statusCodes = {Q:'Q', QUESTIONABLE:'Q', D:'D', DOUBTFUL:'D', P:'P', PROBABLE:'P', O:'O', OUT:'O'};
  const headers = columns.map(([label]) => `<th scope="col">${label}</th>`).join('');
  const rows = recommendations.map(({player}, index) => {
   const values = columns.map(([label, value]) => `<td><span class="ta-rec-label" aria-hidden="true">${label}</span>${value(player, index)}</td>`).join('');
-  const teammates = catalog.players.filter(teammate => {
-   const injury = String(teammate.injury || '').trim().toUpperCase();
-   return teammate.id !== player.id && teammate.nba === player.nba &&
-    Object.hasOwn(statusCodes, injury) && teammate.positions.some(position => player.positions.includes(position));
-  }).slice(0, 3);
-  const context = teammates.length ? `<details><summary>Rotasyon bilgisi</summary>${teammates.map(teammate => {
-   const code = statusCodes[String(teammate.injury).trim().toUpperCase()];
-   return `<div>${esc(teammate.name)} (<span class="ta-rec-injury">${code}</span>)</div>`;
-  }).join('')}</details>` : '';
+  const context = rotationContext(player, catalog.players);
   return `<tr role="row">
    <td class="ta-rec-player-cell">${playerName(player)}</td>${values}
    <td class="ta-rec-context"><a href="${esc(player.newsUrl)}" target="_blank" rel="noopener noreferrer">Yahoo oyuncu haberleri ↗</a>${context}</td>
@@ -236,6 +239,120 @@ el('effCategories').onchange = event => {if(event.target.checked){matchupCategor
 el('playerTable').onclick=e=>{const id=e.target.dataset.lock;if(id){e.target.checked?locks.add(id):locks.delete(id);drawEfficiency();persist()}};
 el('sampleLeague').onclick=async()=>{try{await accept(await (await fetch('./team-snapshot.json')).json(),true)}catch(e){status('Kayıtlı lig kopyası açılamadı: '+e.message)}};
 let apiBase=location.hostname==='tankosedag.github.io'?'https://chaxini-fantasy-basketbol-takvim.onrender.com':'';try{apiBase=(localStorage.getItem('chaxini-team-api')||apiBase).trim().replace(/\/$/,'')}catch{}
+const dailyStatsColumns = [
+ ['mpg', 'DK'], ['pts', 'PTS'], ['reb', 'REB'], ['ast', 'AST'], ['threes', '3PTM'],
+ ['stl', 'ST'], ['blk', 'BLK'], ['to', 'TO'], ['fg', 'FG%'], ['ft', 'FT%']
+];
+let dailyPayload = null;
+let dailyPlayers = [];
+let dailyLoading = false;
+let dailyCheckedAt = 0;
+
+function renderDailyList(metric, target, countLabel) {
+ const number = new Intl.NumberFormat(window.ChaxiniI18n?.locale() || 'tr-TR');
+ const byId = new Map(dailyPlayers.map(player => [player.id, player]));
+ el(target).innerHTML = dailyPayload[metric].map((trend, index) => {
+  const stats = byId.get(trend.id);
+  const player = {...trend, nba: trend.nba || stats?.nba,
+   positions: trend.positions.length ? trend.positions : stats?.positions || [],
+   injury: trend.injury || stats?.injury};
+  const averages = dailyStatsColumns.map(([key, label]) => {
+   const value = key === 'mpg' ? stats?.mpg : stats?.stats?.[key];
+   const suffix = key === 'fg' || key === 'ft';
+   return `<div><dt>${label}</dt><dd>${format(value, suffix)}</dd></div>`;
+  }).join('');
+  return `<li>
+   <div class="daily-player">
+    <span class="daily-rank">${index + 1}</span>
+    ${playerName(player)}
+    <div class="daily-count"><strong>${number.format(trend.count)}</strong><small>${countLabel}</small></div>
+   </div>
+   <dl class="daily-stats">${averages}</dl>
+   ${rotationContext(player, dailyPlayers)}
+  </li>`;
+ }).join('') || '<li>Bu tarih için işlem bulunamadı.</li>';
+}
+
+function renderDaily() {
+ renderDailyList('adds', 'dailyAdds', 'Ekleme');
+ renderDailyList('drops', 'dailyDrops', 'Bırakma');
+}
+
+async function fetchDaily(path) {
+ const response = await fetch(apiBase + path, {cache: 'no-store', signal: AbortSignal.timeout(75000)});
+ let payload;
+ try { payload = await response.json(); }
+ catch { throw Error('Günlük analiz sunucusu yanıt vermedi.'); }
+ if (!response.ok) throw Error(payload.error || 'Yahoo verileri alınamadı.');
+ return {payload, pending: response.status === 202};
+}
+
+function dailyStamp() {
+ el('dailyStatus').innerHTML = `<span>Yahoo işlem tarihi</span> <b data-no-translate>${esc(fmt(dailyPayload.date, {day:'numeric', month:'long', year:'numeric'}))}</b> · <span>Son yenileme</span> <b data-no-translate>${esc(new Date(dailyPayload.updatedAt).toLocaleTimeString(window.ChaxiniI18n?.locale() || 'tr-TR', {hour:'2-digit', minute:'2-digit'}))}</b>`;
+}
+
+async function loadDaily(force = false) {
+ if (dailyLoading) return;
+ dailyLoading = true;
+ el('dailyRefresh').disabled = true;
+ el('dailyStatus').textContent = 'Yahoo işlem listeleri yükleniyor…';
+ try {
+  const {payload} = await fetchDaily('/api/daily-trends' + (force ? '?refresh=1' : ''));
+  dailyPayload = payload;
+  dailyCheckedAt = Date.now();
+  renderDaily();
+  el('dailyLists').hidden = false;
+ } catch {
+  el('dailyStatus').textContent = dailyPayload
+   ? 'Yenileme başarısız. Son yüklenen işlem listeleri gösteriliyor.'
+   : 'Yahoo işlem listeleri alınamadı. Yeniden dene.';
+  dailyLoading = false;
+  el('dailyRefresh').disabled = false;
+  return;
+ }
+ try {
+  const ids = [...new Set([...dailyPayload.adds, ...dailyPayload.drops].map(player => player.id))];
+  if (ids.length) {
+   const params = new URLSearchParams({ids: ids.join(',')});
+   if (force) params.set('retry', '1');
+   const deadline = Date.now() + 180000;
+   while (true) {
+    const {payload, pending} = await fetchDaily('/api/daily-stats?' + params);
+    params.delete('retry');
+    if (!pending) {
+     dailyPlayers = payload.players.map(E.normalize);
+     renderDaily();
+     break;
+    }
+    if (Date.now() >= deadline) throw Error('Yahoo istatistikleri henüz hazır değil.');
+    el('dailyStatus').textContent = 'İşlem listeleri hazır. Oyuncu istatistikleri ve rotasyon bilgisi yükleniyor…';
+    await new Promise(resolve => setTimeout(resolve, 4000));
+   }
+  }
+  dailyStamp();
+ } catch {
+  dailyStamp();
+  const notice = document.createElement('span');
+  notice.textContent = dailyPlayers.length
+   ? ' · İstatistikler yenilenemedi. Son alınan değerler gösteriliyor.'
+   : ' · Oyuncu istatistikleri ve rotasyon bilgisi alınamadı. Yeniden dene.';
+  el('dailyStatus').append(notice);
+ } finally {
+  dailyLoading = false;
+  el('dailyRefresh').disabled = false;
+ }
+}
+
+el('dailyRefresh').onclick = () => loadDaily(true);
+function openDaily() {
+ if (location.hash === '#gunluk-analiz' && Date.now() - dailyCheckedAt >= 60000) loadDaily();
+}
+window.addEventListener('hashchange', openDaily);
+window.addEventListener('chaxini-language', () => {
+ if (dailyPayload) renderDaily();
+});
+openDaily();
+
 (async()=>{const id=await cache.get('lastLeague');if(id){const l=await cache.get('league-'+id),c=l?await cache.get('catalog-'+(new Date().getMonth()>=7?new Date().getFullYear():new Date().getFullYear()-1)):null;if(l&&c){await accept({league:l,catalog:c},true);return}}try{await accept(await (await fetch('./team-snapshot.json')).json(),true)}catch{status('Kayıtlı veri açılamadı. Siteyi bir web sunucusu üzerinden aç.')}})();
 window.addEventListener('chaxini-language',()=>{if(catalog)render()});
 window.addEventListener('focus',()=>{if(catalog&&!el('efficiencyPage').hidden)updateDayStatus()});
