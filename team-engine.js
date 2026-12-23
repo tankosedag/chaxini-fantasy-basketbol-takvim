@@ -48,6 +48,16 @@ function lineup(players,slots,date,schedule){
  active.forEach(p=>assign(p,new Set()));return {players:match.filter(Boolean),scheduled:active.length,benched:active.length-match.filter(Boolean).length};
 }
 function estimate(players){const sum={};for(const k of ['fgm','fga','ftm','fta','threes','pts','reb','ast','stl','blk','to'])sum[k]=players.every(p=>n(p,k)!==null)?players.reduce((s,p)=>s+n(p,k),0):null;sum.fg=sum.fga?sum.fgm/sum.fga:null;sum.ft=sum.fta?sum.ftm/sum.fta:null;return sum}
+function combineStats(actual, projected) {
+ const sum = {};
+ for (const key of ['fgm','fga','ftm','fta','threes','pts','reb','ast','stl','blk','to']) {
+  sum[key] = Number.isFinite(actual[key]) && Number.isFinite(projected[key])
+   ? actual[key] + projected[key] : null;
+ }
+ sum.fg = sum.fga ? sum.fgm / sum.fga : null;
+ sum.ft = sum.fta ? sum.ftm / sum.fta : null;
+ return sum;
+}
 function totals(roster,slots,dates,schedule){const days=dates.map(d=>{const x=lineup(roster,slots,d,schedule);return {date:d,...x,stats:estimate(x.players)}});return {days,games:days.reduce((s,x)=>s+x.players.length,0)}}
 
 function assignedTotals(roster, dates, assignments) {
@@ -60,7 +70,9 @@ function assignedTotals(roster, dates, assignments) {
    return [{...player, slot: row.slot}];
   });
   const players = scheduled.filter(player => player.slot !== 'BN');
-  return {date, players, scheduled: scheduled.length, benched: scheduled.length - players.length,
+  const lockedPlayers = assignments[date].filter(row =>
+   row.played && !row.upcoming && row.slot !== 'BN' && !inactiveSlot(row.slot));
+  return {date, players, lockedPlayers, scheduled: scheduled.length, benched: scheduled.length - players.length,
    stats: estimate(players)};
  });
  return {days, games: days.reduce((sum, day) => sum + day.players.length, 0)};
@@ -70,7 +82,7 @@ function assignedSwap(day, slots, drop, add, schedule) {
  const players = day.players.filter(player => player.id !== drop.id);
  if (!schedule[add.nba]?.includes(day.date)) return players;
  const open = slots.slice();
- for (const player of players) {
+ for (const player of [...players, ...(day.lockedPlayers || [])]) {
   const index = open.indexOf(player.slot);
   if (index >= 0) open.splice(index, 1);
  }
@@ -99,14 +111,14 @@ function matchupScore(own, opponent) {
  };
 }
 
-function matchupUpgrades({roster, players, availability, slots, dates, schedule, locks, own, opponent, selectedCategory, baselineDays}) {
+function matchupUpgrades({roster, players, availability, slots, dates, schedule, locks, own, opponent, selectedCategory, baselineDays, actual = null}) {
  const score = matchupScore(own, opponent);
  const groups = cats.filter(category => {
   if (selectedCategory && category !== selectedCategory) return false;
   const outcome = score.outcomes[category];
   if (outcome === null || outcome > 0) return false;
   const sum = own[category] + opponent[category];
-  return sum === 0 || Math.abs(own[category] - opponent[category]) <= sum * .035 + 1e-9;
+  return sum === 0 || Math.abs(own[category] - opponent[category]) <= sum * .0475 + 1e-9;
  }).map(category => ({category, options: new Map()}));
  if (!groups.length) return [];
 
@@ -122,7 +134,8 @@ function matchupUpgrades({roster, players, availability, slots, dates, schedule,
     ? baselineDays.flatMap(day => assignedSwap(day, slots, drop, add, schedule))
     : dates.flatMap(date => lineup(swapped, slots, date, schedule).players);
    if (!appearances.some(player => player.id === add.id)) continue;
-   const projected = estimate(appearances);
+   const remainingStats = estimate(appearances);
+   const projected = actual ? combineStats(actual, remainingStats) : remainingStats;
    const after = matchupScore(projected, opponent);
    for (const {category, options} of groups) {
     if (after.outcomes[category] !== 1) continue;
@@ -131,7 +144,11 @@ function matchupUpgrades({roster, players, availability, slots, dates, schedule,
     const previous = options.get(add.id);
     if (!previous || after.wins - after.losses > previous.score.wins - previous.score.losses ||
         (after.wins - after.losses === previous.score.wins - previous.score.losses && margin > previous.margin)) {
-     options.set(add.id, {add, drop, value, margin, score: after});
+     options.set(add.id, {add, drop, value, margin, score: after, projected,
+      delta: Object.fromEntries(cats.map(key => [key,
+       Number.isFinite(projected[key]) && Number.isFinite(own[key]) ? projected[key] - own[key] : null])),
+      addGames: appearances.filter(player => player.id === add.id).length,
+      dropGames: baselineDays ? baselineDays.reduce((total, day) => total + day.players.filter(player => player.id === drop.id).length, 0) : null});
     }
    }
   }
@@ -159,5 +176,5 @@ function optimize(roster,players,availability,slots,dates,schedule,locks,needs){
  }
  return {baseline,plans:plans.sort((a,b)=>b.gain-a.gain||a.rankCost-b.rankCost).filter((p,i,a)=>a.findIndex(q=>q.add.id===p.add.id)===i).slice(0,6)};
 }
-const api={cats,normalize,inScope,healthy,eligible,recommend,rates,fits,lineup,estimate,totals,assignedTotals,protectedPlayer,optimize,matchupScore,matchupUpgrades};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.TeamEngine=api;
+const api={cats,normalize,inScope,healthy,eligible,recommend,rates,fits,lineup,estimate,totals,assignedTotals,combineStats,protectedPlayer,optimize,matchupScore,matchupUpgrades};if(typeof module!=='undefined'&&module.exports)module.exports=api;else root.TeamEngine=api;
 })(typeof window==='undefined'?{}:window);

@@ -101,13 +101,13 @@ function getMatchup(week, team) {
  const id = league.id;
  const key = `${id}/${week.number}/${team.id}`;
  const cached = matchupRequests.get(key);
- if (cached && (cached.pending || Date.now() - cached.checkedAt < 300000)) return cached;
+ if (cached && (cached.pending || Date.now() - cached.checkedAt < 60000)) return cached;
  const entry = {pending: true, checkedAt: Date.now(), data: null};
  matchupRequests.set(key, entry);
  if (matchupRequests.size > 64) matchupRequests.delete(matchupRequests.keys().next().value);
  const params = new URLSearchParams({id, team: team.id, week: week.number});
  const controller = new AbortController();
- const timer = setTimeout(() => controller.abort(), 95000);
+ const timer = setTimeout(() => controller.abort(), 180000);
  fetch(`${apiBase}/api/matchup?${params}`, {cache: 'no-store', signal: controller.signal})
   .then(async response => {
    if (!response.ok) return;
@@ -115,7 +115,8 @@ function getMatchup(week, team) {
    const verifiedDays = match.dates?.length && match.dates.every(day =>
     Array.isArray(match.dailyLineups?.[day]?.[team.id]) && Array.isArray(match.dailyLineups?.[day]?.[match.opponent]));
    if (match.team === team.id && match.week === week.number && match.start === week.start && match.end === week.end &&
-       match.rosters?.[team.id]?.lineup && match.rosters?.[match.opponent]?.lineup && verifiedDays) {
+       match.rosters?.[team.id]?.lineup && match.rosters?.[match.opponent]?.lineup &&
+       match.actualTotals?.[team.id] && match.actualTotals?.[match.opponent] && match.catalog?.players?.length && verifiedDays) {
     entry.data = match;
    }
   }).catch(() => {}).finally(() => {
@@ -137,7 +138,7 @@ function statText(value, category) {
  return format(value, category === 'fg' || category === 'ft');
 }
 
-function efficiencyTable(baseline, own, opponent, rival, score) {
+function efficiencyTable(baseline, own, opponent, rival, score, actual, playedGames) {
  const cell = (label, value, className='') => `<td role="cell" class="${className}"><span class="ta-eff-label" aria-hidden="true">${label}</span>${value}</td>`;
  const blank = '<td class="ta-eff-empty"></td>';
  const stats = values => E.cats.map(category => cell(labels[category], statText(values[category], category))).join('');
@@ -155,7 +156,7 @@ function efficiencyTable(baseline, own, opponent, rival, score) {
  }).join('');
  return `<table class="ta-stats ta-eff-table" role="table"><thead><tr role="row"><th>GÜN</th><th>MAÇI OLAN</th><th>OYNATILABİLEN</th><th>YEDEKTE KALAN</th>
   ${E.cats.map(category => `<th>${labels[category]}</th>`).join('')}<th>TAHMİNİ SKOR</th></tr></thead>
-  <tbody role="rowgroup">${dailyRows}${sumRow('Takım toplamı', baseline.games, own)}
+  <tbody role="rowgroup">${dailyRows}${sumRow('Oynanan maçlar', playedGames, actual)}${sumRow('Takım toplamı', baseline.games + playedGames, own)}
   <tr role="row" class="ta-match-arrows"><td class="ta-eff-empty" colspan="4"></td>${scoreCells}
   ${cell('TAHMİNİ SKOR', score.known ? `${score.wins}-${score.losses}` : '—', 'ta-match-score')}</tr>
   ${sumRow('Rakip toplamı', opponent.games, opponent.stats, rival.name)}</tbody></table>`;
@@ -163,15 +164,23 @@ function efficiencyTable(baseline, own, opponent, rival, score) {
 
 function matchupSuggestions(category, groups, own, opponent, score) {
  if (score.outcomes[category] === 1) return '<p class="ta-empty">Bu kategoride takımın zaten önde.</p>';
- if (!groups.length) return '<p class="ta-empty">Bu kategori %3,5 fark sınırında değil veya karşılaştırma verisi eksik.</p>';
+ if (!groups.length) return '<p class="ta-empty">Bu kategori %4,75 fark sınırında değil veya karşılaştırma verisi eksik.</p>';
  const {options} = groups[0];
  const playerCard = (label, player) => `<div><span class="ta-match-pair-label">${label}</span>${playerName(player)}</div>`;
  return `<section class="ta-match-category"><h3>${labels[category]}</h3>
-  ${options.length ? `<ul>${options.map(({add, drop, value, score: projected}) => `<li>
+  ${options.length ? `<ul>${options.map(({add, drop, value, score: projected, projected: updated, delta, addGames, dropGames}) => `<li>
    <div class="ta-match-pair">${playerCard('Ekle',add)}${playerCard('Bırak',drop)}</div>
    <div class="ta-match-effect"><strong>${labels[category]}</strong> <strong>${statText(add.stats[category],category)}</strong>
     · <span>Takım tahmini</span> ${statText(own[category],category)} → <strong>${statText(value,category)}</strong>
     · <span>Rakip</span> ${statText(opponent[category],category)} · <span>Tahmini skor</span> <b>${projected.wins}-${projected.losses}</b></div>
+   <p class="ta-swap-games"><span>Eklenen oyuncunun kalan katkısı</span> ${addGames} <span>maç</span> · <span>Bırakılan oyuncudan vazgeçilen</span> ${dropGames ?? '—'} <span>maç</span></p>
+   <div class="ta-swap-stats"><table><thead><tr><th>İstatistik</th><th>Önce</th><th>Sonra</th><th>Değişim</th></tr></thead><tbody>${E.cats.map(key => {
+    const change = delta[key];
+    const beneficial = key === 'to' ? change < 0 : change > 0;
+    const percentage = key === 'fg' || key === 'ft';
+    const difference = Number.isFinite(change) ? (change > 0 ? '+' : '') + (change * (percentage ? 100 : 1)).toFixed(1) + (percentage ? ' pp' : '') : '—';
+    return `<tr><td>${key === category ? `<strong>${labels[key]}</strong>` : labels[key]}</td><td>${statText(own[key],key)}</td><td>${statText(updated[key],key)}</td><td class="${change === 0 ? '' : beneficial ? 'positive' : 'negative'}">${difference}</td></tr>`;
+   }).join('')}</tbody></table></div>
   </li>`).join('')}</ul>` : '<p>Bu kategori için uygun oyuncu bulunamadı.</p>'}
  </section>`;
 }
@@ -208,25 +217,28 @@ function drawEfficiency() {
  }
  const yahooOwn = match.data.rosters[team.id];
  const yahooRival = match.data.rosters[rival.id];
- const playersById = new Map(catalog.players.map(player => [player.id, player]));
+ const projectionPlayers = match.data.catalog.players.map(E.normalize);
+ const playersById = new Map(projectionPlayers.map(player => [player.id, player]));
  const players = currentRoster(yahooOwn, playersById);
  const rivalPlayers = currentRoster(yahooRival, playersById);
  const slots = yahooOwn.slots;
  const assignments = teamId => Object.fromEntries(dates.map(day => [day, match.data.dailyLineups[day][teamId]]));
  const baseline = E.assignedTotals(players, dates, assignments(team.id));
- const own = E.estimate(baseline.days.flatMap(day => day.players));
+ const actual = match.data.actualTotals[team.id];
+ const own = E.combineStats(actual, E.estimate(baseline.days.flatMap(day => day.players)));
  const projection = E.assignedTotals(rivalPlayers, dates, assignments(rival.id));
- const opponent = {games: projection.games, stats: E.estimate(projection.days.flatMap(day => day.players))};
+ const opponent = {games: projection.games + match.data.gamesPlayed[rival.id],
+  stats: E.combineStats(match.data.actualTotals[rival.id], E.estimate(projection.days.flatMap(day => day.players)))};
  const score = E.matchupScore(own, opponent.stats);
  const availability = {...league.availability};
  for (const id of [...Object.keys(yahooOwn.lineup), ...Object.keys(yahooRival.lineup)]) availability[id] = 'owned';
- const groups = E.matchupUpgrades({roster: players, players: catalog.players, availability,
-  slots, dates, schedule: games, locks, own, opponent: opponent.stats, selectedCategory: matchupCategory, baselineDays: baseline.days});
- el('effSummary').textContent = `${week.number}. hafta · ${fmt(date)} – ${fmt(week.end)} · Kalan maçların tahmini`;
+ const groups = E.matchupUpgrades({roster: players, players: projectionPlayers, availability,
+  slots, dates, schedule: games, locks, own, opponent: opponent.stats, selectedCategory: matchupCategory, baselineDays: baseline.days, actual});
+ el('effSummary').textContent = `${week.number}. hafta · ${fmt(date)} – ${fmt(week.end)} · Oynanan maçlar + kalan maçların tahmini`;
  if (dates.includes(current) && !(liveDay.date === current && liveDay.states)) {
   el('effSummary').textContent += ' · Bugünkü takviye maçları ESPN maç durumu alındığında değerlendirilir.';
  }
- el('effDays').innerHTML = efficiencyTable(baseline, own, opponent, rival, score);
+ el('effDays').innerHTML = efficiencyTable(baseline, own, opponent, rival, score, actual, match.data.gamesPlayed[team.id]);
  el('effPickers').hidden = false;
  el('effPlans').innerHTML = matchupSuggestions(matchupCategory, groups, own, opponent.stats, score);
  if (!dayLoading && dates.includes(current) && (liveDay.date !== current || Date.now() - liveDay.checkedAt >= 60000)) updateDayStatus();

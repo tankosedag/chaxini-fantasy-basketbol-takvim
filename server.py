@@ -384,8 +384,39 @@ def parse_matchup(source, league, team, week):
             dates.add(date)
     if not dates:
         raise ValueError('Yahoo eşleşme tarihleri bulunamadı.')
+    totals = {}
+    stat_columns = {'FGM/A*':'fgm', 'FTM/A*':'ftm', '3PTM':'threes', 'PTS':'pts',
+                    'REB':'reb', 'AST':'ast', 'ST':'stl', 'BLK':'blk', 'TO':'to'}
+    headers = [text(cell) for cell in table.xpath('./thead/tr/th')]
+    for row in table.xpath('./tbody/tr'):
+        cells = row.xpath('./td')
+        ids = [re.fullmatch(rf'/nba/{league}/(\d+)/?', urlparse(href).path)
+               for href in cells[0].xpath('.//a/@href')]
+        ids = [match[1] for match in ids if match]
+        if not ids or ids[0] not in teams:
+            continue
+        values = {}
+        for label, key in stat_columns.items():
+            if label not in headers:
+                raise ValueError('Yahoo haftalık toplam istatistikleri eksik.')
+            raw = text(cells[headers.index(label)]).replace(',', '')
+            if key in {'fgm','ftm'}:
+                pair = raw.split('/') if '/' in raw else ['0', '0'] if raw in {'-', '—', ''} else []
+                if len(pair) != 2:
+                    raise ValueError('Yahoo haftalık şut toplamı okunamadı.')
+                values[key], values[key.replace('m','a')] = [num(value) for value in pair]
+            else:
+                values[key] = 0 if raw in {'-', '—', ''} else num(raw)
+        if any(value is None for value in values.values()):
+            raise ValueError('Yahoo haftalık toplamı okunamadı.')
+        values['fg'] = values['fgm'] / values['fga'] if values['fga'] else None
+        values['ft'] = values['ftm'] / values['fta'] if values['fta'] else None
+        totals[ids[0]] = values
+    if set(totals) != set(teams):
+        raise ValueError('Yahoo iki takımın haftalık toplamları doğrulanamadı.')
     return {'team': team, 'opponent': opponent, 'week': int(week),
-            'start': min(dates), 'end': max(dates), 'dates': sorted(dates)}
+            'start': min(dates), 'end': max(dates), 'dates': sorted(dates),
+            'actualTotals': totals}
 
 def parse_daily_matchup(source, league, teams, week, date):
     document = html.fromstring(source)
@@ -420,8 +451,10 @@ def parse_daily_matchup(source, league, teams, week, date):
                 raise ValueError('Yahoo günlük kadro yuvası okunamadı.')
             games = cells[column].xpath('.//span[contains(concat(" ",normalize-space(@class)," ")," ysf-game-status ")]/a')
             upcoming = any(re.match(r'^\d{1,2}:\d{2}\s*[ap]m\b', text(game), re.I) for game in games)
+            stats_cells = cells[column+1:column+10]
+            played = any(re.fullmatch(r'\d+(?:\.\d+)?|\.\d+', text(cell)) for cell in stats_cells)
             lineups[team].append({'id': player['id'], 'slot': slot,
-                                  'injury': player['injury'], 'upcoming': upcoming})
+                                  'injury': player['injury'], 'upcoming': upcoming, 'played': played})
     return lineups
 
 def parse_current_roster(source, league, team):
@@ -447,6 +480,25 @@ def parse_current_roster(source, league, team):
         raise ValueError('Yahoo güncel kadrosu okunamadı.')
     return {'lineup': lineup, 'slots': slots}
 
+def projection_catalog(league):
+    path = CACHE / f'catalog-{season()}.json'
+    with LOCK:
+        cached = json.loads(path.read_text()) if path.exists() else {}
+    if (cached.get('schemaVersion') == CATALOG_SCHEMA and cached.get('players')
+            and time.time() - path.stat().st_mtime < 300):
+        return cached
+    players = fetch_catalog(league)
+    games = team_games()
+    for player in players:
+        player['teamGp'] = games.get(player['nba'])
+        player.pop('_availability', None)
+    result = {'schemaVersion': CATALOG_SCHEMA, 'season': season(), 'updatedAt': now(),
+              'players': players, 'teamGames': games}
+    with LOCK:
+        atomic(path, result)
+    return result
+
+
 def league_matchup(league, team, week):
     if not (re.fullmatch(r'\d{1,10}', league) and re.fullmatch(r'\d{1,4}', team)
             and re.fullmatch(r'\d{1,2}', week) and 1 <= int(week) <= 52):
@@ -454,17 +506,24 @@ def league_matchup(league, team, week):
     key = (league, team, week)
     with MATCHUP_LOCK:
         cached = MATCHUPS.get(key)
-        if cached and time.monotonic() - cached[0] < 300:
+        if cached and time.monotonic() - cached[0] < 60:
             return cached[1]
         generation = MATCHUP_GENERATION
     url = f'https://basketball.fantasysports.yahoo.com/nba/{league}/matchup?date=totals&week={week}&mid1={team}'
     result = parse_matchup(get(url), league, team, week)
     teams = (team, result['opponent'])
     with concurrent.futures.ThreadPoolExecutor(max_workers=9) as pool:
+        catalog_job = pool.submit(projection_catalog, league)
         roster_pages = {tid: pool.submit(get, f'https://basketball.fantasysports.yahoo.com/nba/{league}/{tid}') for tid in teams}
         daily_pages = {day: pool.submit(get, f'https://basketball.fantasysports.yahoo.com/nba/{league}/matchup?week={week}&mid1={team}&mid2={teams[1]}&date={day}') for day in result['dates']}
         result['rosters'] = {tid: parse_current_roster(page.result(), league, tid) for tid, page in roster_pages.items()}
         result['dailyLineups'] = {day: parse_daily_matchup(page.result(), league, teams, week, day) for day, page in daily_pages.items()}
+        result['catalog'] = catalog_job.result()
+        result['gamesPlayed'] = {
+            tid: sum(1 for lineups in result['dailyLineups'].values() for row in lineups[tid]
+                     if row['played'] and roster_slot(row['slot']) != 'BN' and not inactive_slot(row['slot']))
+            for tid in teams
+        }
     with MATCHUP_LOCK:
         if generation != MATCHUP_GENERATION:
             return result
